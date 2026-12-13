@@ -1,0 +1,691 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { QRCodeSVG } from 'qrcode.react';
+import { Html5Qrcode } from 'html5-qrcode';
+import {
+  QrCode,
+  ScanLine,
+  Plus,
+  Fingerprint,
+  Heart,
+  CheckCircle2,
+  X,
+  Delete,
+  ArrowDownLeft,
+  Smartphone,
+  ShieldCheck
+} from 'lucide-react';
+
+// Developer wallet details for the Support Developer bar
+const DEVELOPER_ACCOUNT = {
+  id: '254700000001',
+  name: 'Brevey (App Developer)',
+};
+
+export default function App() {
+  // --- 1. PERSISTENT SESSION STATE (No lock on app open) ---
+  const [user, setUser] = useState(() => {
+    const saved = localStorage.getItem('fastpay_user');
+    return saved ? JSON.parse(saved) : null;
+  });
+
+  // Onboarding state (WhatsApp-style SMS OTP)
+  const [authStep, setAuthStep] = useState('PHONE'); // PHONE | OTP | SETUP
+  const [phoneInput, setPhoneInput] = useState('');
+  const [otpInput, setOtpInput] = useState('');
+  const [nameInput, setNameInput] = useState('');
+  const [setupPin, setSetupPin] = useState('');
+
+  // --- 2. CORE SINGLE-SCREEN STATES ---
+  const [activeSheet, setActiveSheet] = useState(null); // null | 'SCAN' | 'GENERATE_QR' | 'TOPUP' | 'PAY_AUTH'
+  const [topupAmount, setTopupAmount] = useState('500');
+  const [isTopupPending, setIsTopupPending] = useState(false);
+
+  // Dynamic QR Generator state (Always includes exact amount + expiry)
+  const [requestAmount, setRequestAmount] = useState('150');
+  const [dynamicQrPayload, setDynamicQrPayload] = useState('');
+
+  // Instant Payment Overlay state (Displays ONLY receiver's registered name + amount)
+  const [pendingPayment, setPendingPayment] = useState(null); // { recipientName, recipientId, amount, isDevTip }
+  const [pinEntry, setPinEntry] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [paymentSuccess, setPaymentSuccess] = useState(null);
+
+  const scannerRef = useRef(null);
+
+  // Save user state automatically
+  useEffect(() => {
+    if (user) {
+      localStorage.setItem('fastpay_user', JSON.stringify(user));
+    }
+  }, [user]);
+
+  // --- ONBOARDING HANDLERS ---
+  const handleSendOtp = (e) => {
+    e.preventDefault();
+    if (phoneInput.length < 9) return;
+    // In production: POST /api/auth/send-otp via Africa's Talking / Firebase
+    setAuthStep('OTP');
+  };
+
+  const handleVerifyOtp = (e) => {
+    e.preventDefault();
+    if (otpInput.length !== 6) return;
+    // In production: POST /api/auth/verify-otp
+    setAuthStep('SETUP');
+  };
+
+  const handleCompleteSetup = async (e) => {
+    e.preventDefault();
+    if (!nameInput.trim() || setupPin.length !== 4) return;
+
+    // Optional: Register WebAuthn device passkey for native fingerprint prompt
+    let hasBiometrics = false;
+    if (window.PublicKeyCredential) {
+      try {
+        const available = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+        hasBiometrics = available;
+      } catch {
+        hasBiometrics = false;
+      }
+    }
+
+    const newUser = {
+      id: phoneInput.startsWith('254') ? phoneInput : `254${phoneInput.replace(/^0+/, '')}`,
+      name: nameInput.trim(),
+      pin: setupPin, // Store hashed on backend in production
+      balance: 500, // Starter demo balance
+      hasBiometrics,
+    };
+    setUser(newUser);
+  };
+
+  // --- DYNAMIC QR GENERATION ---
+  const openDynamicQrGenerator = () => {
+    refreshDynamicQr(requestAmount || '100');
+    setActiveSheet('GENERATE_QR');
+  };
+
+  const refreshDynamicQr = (amt) => {
+    const numericAmt = Math.max(1, Number(amt) || 0);
+    // Every QR code is dynamic: embeds receiver's registered name, exact amount & 5-min expiry
+    const payload = JSON.stringify({
+      v: 2,
+      type: 'DYNAMIC',
+      toId: user.id,
+      toName: user.name,
+      amount: numericAmt,
+      nonce: Math.random().toString(36).substring(2, 8).toUpperCase(),
+      exp: Date.now() + 5 * 60 * 1000,
+    });
+    setDynamicQrPayload(payload);
+  };
+
+  // --- ZERO-LAG CAMERA QR SCANNER ---
+  useEffect(() => {
+    if (activeSheet !== 'SCAN') return;
+
+    const html5QrCode = new Html5Qrcode('qr-reader');
+    scannerRef.current = html5QrCode;
+
+    html5QrCode
+      .start(
+        { facingMode: 'environment' },
+        { fps: 15, qrbox: { width: 240, height: 240 } },
+        (decodedText) => {
+          handleScannedQr(decodedText);
+        },
+        () => {} // Ignore frame scan misses for zero console lag
+      )
+      .catch((err) => {
+        console.error('Camera start failed:', err);
+      });
+
+    return () => {
+      if (scannerRef.current && scannerRef.current.isScanning) {
+        scannerRef.current.stop().catch(() => {});
+      }
+    };
+  }, [activeSheet]);
+
+  const handleScannedQr = (rawText) => {
+    try {
+      const data = JSON.parse(rawText);
+      if (data.type !== 'DYNAMIC' || !data.toName || !data.amount) {
+        alert('Invalid or non-dynamic QR code.');
+        return;
+      }
+      if (data.exp && Date.now() > data.exp) {
+        alert('This dynamic QR code has expired. Ask receiver to refresh.');
+        return;
+      }
+      if (data.toId === user.id) {
+        alert('You cannot scan your own QR code.');
+        return;
+      }
+
+      // Stop scanner immediately and launch single-step Biometric/PIN overlay
+      if (scannerRef.current && scannerRef.current.isScanning) {
+        scannerRef.current.stop().catch(() => {});
+      }
+      initiateInstantPayment({
+        recipientName: data.toName,
+        recipientId: data.toId,
+        amount: Number(data.amount),
+        isDevTip: false,
+      });
+    } catch {
+      alert('Unrecognized QR format.');
+    }
+  };
+
+  // --- INSTANT PAYMENT + FINGERPRINT / PIN TRIGGER (NO EXTRA TAB) ---
+  const initiateInstantPayment = (paymentDetails) => {
+    setPinEntry('');
+    setAuthError('');
+    setPendingPayment(paymentDetails);
+    setActiveSheet('PAY_AUTH');
+
+    // Automatically trigger device biometric prompt if available
+    if (user?.hasBiometrics) {
+      triggerBiometricAuth(paymentDetails);
+    }
+  };
+
+  const triggerBiometricAuth = async (paymentDetails = pendingPayment) => {
+    try {
+      // Triggers native Android Fingerprint / iOS FaceID dialog via WebAuthn
+      const challenge = new Uint8Array(32);
+      window.crypto.getRandomValues(challenge);
+
+      await navigator.credentials.get({
+        publicKey: {
+          challenge,
+          timeout: 60000,
+          userVerification: 'required',
+          rpId: window.location.hostname,
+        },
+      });
+      executeLedgerTransfer(paymentDetails);
+    } catch {
+      // User canceled fingerprint or device fell back to PIN entry
+      setAuthError('Touch sensor failed or canceled — enter 4-digit PIN');
+    }
+  };
+
+  const handlePinKey = (digit) => {
+    if (pinEntry.length >= 4) return;
+    const nextPin = pinEntry + digit;
+    setPinEntry(nextPin);
+    setAuthError('');
+
+    if (nextPin.length === 4) {
+      if (nextPin === user.pin) {
+        executeLedgerTransfer(pendingPayment);
+      } else {
+        setAuthError('Incorrect PIN');
+        setTimeout(() => setPinEntry(''), 300);
+      }
+    }
+  };
+
+  const executeLedgerTransfer = (payment) => {
+    if (!payment) return;
+    if (user.balance < payment.amount) {
+      setAuthError('Insufficient balance. Top up via M-PESA.');
+      setPinEntry('');
+      return;
+    }
+
+    // Optimistic zero-lag balance deduction (syncs to backend ledger asynchronously)
+    setUser((prev) => ({
+      ...prev,
+      balance: prev.balance - payment.amount,
+    }));
+
+    setActiveSheet(null);
+    setPendingPayment(null);
+    setPaymentSuccess({
+      name: payment.recipientName,
+      amount: payment.amount,
+    });
+
+    setTimeout(() => setPaymentSuccess(null), 2600);
+  };
+
+  // --- M-PESA STK PUSH TOP-UP ---
+  const handleMpesaTopup = (e) => {
+    e.preventDefault();
+    const amt = Number(topupAmount);
+    if (!amt || amt < 10) return;
+
+    setIsTopupPending(true);
+    // In production: POST /api/mpesa/stkpush -> wait for Daraja webhook callback
+    setTimeout(() => {
+      setUser((prev) => ({ ...prev, balance: prev.balance + amt }));
+      setIsTopupPending(false);
+      setActiveSheet(null);
+      setPaymentSuccess({ name: 'M-PESA Top-Up', amount: `+${amt}` });
+      setTimeout(() => setPaymentSuccess(null), 2500);
+    }, 1800);
+  };
+
+  // ============================================================================
+  // RENDER 1: FIRST-TIME WHATSAPP-STYLE SMS OTP ONBOARDING
+  // ============================================================================
+  if (!user) {
+    return (
+      <div className="min-h-screen bg-zinc-950 text-white flex flex-col justify-center px-6 max-w-md mx-auto">
+        <div className="mb-8">
+          <div className="w-12 h-12 rounded-2xl bg-emerald-500/15 text-emerald-400 flex items-center justify-center mb-4">
+            <Smartphone className="w-6 h-6" />
+          </div>
+          <h1 className="text-2xl font-bold tracking-tight">
+            {authStep === 'PHONE' && 'Verify your mobile number'}
+            {authStep === 'OTP' && 'Enter 6-digit SMS code'}
+            {authStep === 'SETUP' && 'Set your payment identity'}
+          </h1>
+          <p className="text-zinc-400 text-sm mt-1">
+            {authStep === 'PHONE' && 'We will send a one-time SMS PIN to link your wallet.'}
+            {authStep === 'OTP' && `Code sent via SMS to +254 ${phoneInput}`}
+            {authStep === 'SETUP' && 'This name appears when others scan your QR code.'}
+          </p>
+        </div>
+
+        {authStep === 'PHONE' && (
+          <form onSubmit={handleSendOtp} className="space-y-4">
+            <div className="flex items-center bg-zinc-900 border border-zinc-800 rounded-xl px-4 py-3.5">
+              <span className="text-zinc-400 font-medium mr-2">+254</span>
+              <input
+                type="tel"
+                placeholder="712 345 678"
+                value={phoneInput}
+                onChange={(e) => setPhoneInput(e.target.value.replace(/\D/g, ''))}
+                className="bg-transparent flex-1 text-lg focus:outline-none"
+                autoFocus
+              />
+            </div>
+            <button
+              type="submit"
+              className="w-full bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold py-3.5 rounded-xl transition"
+            >
+              Send Verification SMS
+            </button>
+          </form>
+        )}
+
+        {authStep === 'OTP' && (
+          <form onSubmit={handleVerifyOtp} className="space-y-4">
+            <input
+              type="text"
+              maxLength={6}
+              placeholder="000000"
+              value={otpInput}
+              onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, ''))}
+              className="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-4 py-3.5 text-center text-2xl tracking-[0.5em] font-mono focus:outline-none focus:border-emerald-500"
+              autoFocus
+            />
+            <button
+              type="submit"
+              className="w-full bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold py-3.5 rounded-xl transition"
+            >
+              Verify Code
+            </button>
+          </form>
+        )}
+
+        {authStep === 'SETUP' && (
+          <form onSubmit={handleCompleteSetup} className="space-y-4">
+            <div>
+              <label className="text-xs text-zinc-400 uppercase tracking-wider">Registered Display Name</label>
+              <input
+                type="text"
+                placeholder="e.g. Brevey Emoja"
+                value={nameInput}
+                onChange={(e) => setNameInput(e.target.value)}
+                className="w-full mt-1 bg-zinc-900 border border-zinc-800 rounded-xl px-4 py-3 text-base focus:outline-none focus:border-emerald-500"
+                autoFocus
+              />
+            </div>
+            <div>
+              <label className="text-xs text-zinc-400 uppercase tracking-wider">Create 4-Digit Payment PIN</label>
+              <input
+                type="password"
+                maxLength={4}
+                inputMode="numeric"
+                placeholder="••••"
+                value={setupPin}
+                onChange={(e) => setSetupPin(e.target.value.replace(/\D/g, ''))}
+                className="w-full mt-1 bg-zinc-900 border border-zinc-800 rounded-xl px-4 py-3 text-center text-xl tracking-[0.5em] focus:outline-none focus:border-emerald-500"
+              />
+            </div>
+            <button
+              type="submit"
+              className="w-full bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold py-3.5 rounded-xl transition"
+            >
+              Launch Wallet
+            </button>
+          </form>
+        )}
+      </div>
+    );
+  }
+
+  // ============================================================================
+  // RENDER 2: SINGLE-SCREEN ZERO-LAG MAIN APP
+  // ============================================================================
+  return (
+    <div className="min-h-screen bg-zinc-950 text-white flex flex-col justify-between max-w-md mx-auto select-none">
+      {/* TOP: BALANCE CARD */}
+      <header className="p-5 pt-7">
+        <div className="flex items-center justify-between mb-4">
+          <span className="text-xs font-medium text-zinc-400">{user.name}</span>
+          <span className="text-xs text-emerald-400 bg-emerald-500/10 px-2.5 py-1 rounded-full flex items-center gap-1">
+            <ShieldCheck className="w-3.5 h-3.5" /> Instant Pay Ready
+          </span>
+        </div>
+
+        <div className="bg-zinc-900 border border-zinc-800/90 rounded-3xl p-6 shadow-lg">
+          <p className="text-xs uppercase tracking-wider text-zinc-400">Available Balance</p>
+          <div className="flex items-baseline gap-2 mt-1">
+            <span className="text-4xl font-bold tracking-tight">
+              {user.balance.toLocaleString()}
+            </span>
+            <span className="text-sm font-semibold text-emerald-400">COINS</span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 mt-6">
+            <button
+              onClick={() => setActiveSheet('TOPUP')}
+              className="flex items-center justify-center gap-2 bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold py-3 rounded-2xl text-sm active:scale-[0.98] transition"
+            >
+              <Plus className="w-4 h-4" /> Buy via M-PESA
+            </button>
+            <button
+              onClick={openDynamicQrGenerator}
+              className="flex items-center justify-center gap-2 bg-zinc-800 hover:bg-zinc-700 text-white font-medium py-3 rounded-2xl text-sm active:scale-[0.98] transition"
+            >
+              <ArrowDownLeft className="w-4 h-4 text-emerald-400" /> Dynamic QR
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* CENTER: PRIMARY SCAN TO PAY TRIGGER */}
+      <main className="flex-1 flex flex-col items-center justify-center px-6">
+        <button
+          onClick={() => setActiveSheet('SCAN')}
+          className="group relative w-48 h-48 rounded-full bg-emerald-500/10 border-2 border-emerald-500/40 flex flex-col items-center justify-center active:scale-95 transition-transform"
+        >
+          <div className="w-36 h-36 rounded-full bg-emerald-500 text-zinc-950 flex flex-col items-center justify-center shadow-[0_0_40px_rgba(16,185,129,0.35)]">
+            <ScanLine className="w-12 h-12 mb-1 stroke-[2.2]" />
+            <span className="font-bold text-base tracking-wide">SCAN TO PAY</span>
+          </div>
+        </button>
+        <p className="text-zinc-500 text-xs mt-4">
+          Point at any dynamic QR • Authorize instantly
+        </p>
+      </main>
+
+      {/* BOTTOM: SUPPORT DEVELOPER BAR */}
+      <footer className="p-4 pb-6">
+        <div className="bg-zinc-900/90 border border-zinc-800 rounded-2xl p-3.5">
+          <div className="flex items-center justify-between mb-2.5">
+            <span className="text-xs font-medium text-zinc-300 flex items-center gap-1.5">
+              <Heart className="w-3.5 h-3.5 text-rose-500 fill-rose-500" /> Support Developer
+            </span>
+            <span className="text-[11px] text-zinc-500">1-tap tip</span>
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            {[10, 50, 100].map((tipAmt) => (
+              <button
+                key={tipAmt}
+                onClick={() =>
+                  initiateInstantPayment({
+                    recipientName: DEVELOPER_ACCOUNT.name,
+                    recipientId: DEVELOPER_ACCOUNT.id,
+                    amount: tipAmt,
+                    isDevTip: true,
+                  })
+                }
+                className="bg-zinc-800 hover:bg-zinc-700 active:scale-95 text-white font-semibold py-2 rounded-xl text-xs transition"
+              >
+                {tipAmt} COINS
+              </button>
+            ))}
+          </div>
+        </div>
+      </footer>
+
+      {/* ========================================================================
+          INSTANT TOAST FEEDBACK (Zero extra screen)
+         ======================================================================== */}
+      {paymentSuccess && (
+        <div className="fixed top-6 left-1/2 -translate-x-1/2 bg-emerald-500 text-zinc-950 px-5 py-3 rounded-full shadow-2xl flex items-center gap-2 font-semibold text-sm z-50 animate-bounce">
+          <CheckCircle2 className="w-5 h-5" />
+          <span>
+            {paymentSuccess.amount} COINS → {paymentSuccess.name}
+          </span>
+        </div>
+      )}
+
+      {/* ========================================================================
+          SHEET 1: CAMERA QR SCANNER
+         ======================================================================== */}
+      {activeSheet === 'SCAN' && (
+        <div className="fixed inset-0 bg-black z-40 flex flex-col justify-between p-6 max-w-md mx-auto">
+          <div className="flex items-center justify-between">
+            <span className="font-semibold text-sm">Scan Dynamic QR</span>
+            <button
+              onClick={() => setActiveSheet(null)}
+              className="p-2 bg-zinc-900 rounded-full text-zinc-300"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <div className="relative rounded-3xl overflow-hidden border-2 border-emerald-500/60 bg-zinc-900">
+            <div id="qr-reader" className="w-full" />
+          </div>
+
+          {/* Demo Simulator Button so you can test without a second phone */}
+          <button
+            onClick={() =>
+              handleScannedQr(
+                JSON.stringify({
+                  v: 2,
+                  type: 'DYNAMIC',
+                  toId: '254711223344',
+                  toName: 'Sarah Wanjiku',
+                  amount: 120,
+                  exp: Date.now() + 60000,
+                })
+              )
+            }
+            className="w-full py-3 rounded-xl bg-zinc-900 border border-zinc-800 text-xs text-emerald-400 font-medium"
+          >
+            Simulate Scanning "Sarah Wanjiku (120 COINS)"
+          </button>
+        </div>
+      )}
+
+      {/* ========================================================================
+          SHEET 2: ZERO-EXTRA-TAB PAYMENT OVERLAY (ONLY RECEIVER NAME + FINGERPRINT/PIN)
+         ======================================================================== */}
+      {activeSheet === 'PAY_AUTH' && pendingPayment && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-end justify-center max-w-md mx-auto">
+          <div className="w-full bg-zinc-900 border-t border-zinc-800 rounded-t-3xl p-6 pb-8 animate-slide-up">
+            <div className="flex justify-end">
+              <button
+                onClick={() => setActiveSheet(null)}
+                className="p-1.5 bg-zinc-800 rounded-full text-zinc-400"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Displays ONLY receiver's registered name & exact dynamic amount */}
+            <div className="text-center mt-1 mb-6">
+              <p className="text-xs uppercase tracking-widest text-zinc-400">Pay To</p>
+              <h2 className="text-2xl font-bold text-white mt-1">
+                {pendingPayment.recipientName}
+              </h2>
+              <div className="inline-block mt-3 px-4 py-1.5 rounded-full bg-emerald-500/15 text-emerald-400 font-bold text-lg">
+                {pendingPayment.amount.toLocaleString()} COINS
+              </div>
+            </div>
+
+            {/* Instant Fingerprint Trigger */}
+            <div className="flex flex-col items-center mb-6">
+              <button
+                onClick={() => triggerBiometricAuth(pendingPayment)}
+                className="w-16 h-16 rounded-2xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-400 flex items-center justify-center active:scale-95 transition"
+              >
+                <Fingerprint className="w-9 h-9" />
+              </button>
+              <span className="text-xs text-zinc-400 mt-2">
+                Touch fingerprint or enter 4-digit PIN
+              </span>
+              {authError && <p className="text-xs text-rose-400 mt-1">{authError}</p>}
+            </div>
+
+            {/* PIN Dots */}
+            <div className="flex justify-center gap-3 mb-5">
+              {[0, 1, 2, 3].map((idx) => (
+                <div
+                  key={idx}
+                  className={`w-3.5 h-3.5 rounded-full transition ${
+                    pinEntry.length > idx ? 'bg-emerald-400 scale-110' : 'bg-zinc-700'
+                  }`}
+                />
+              ))}
+            </div>
+
+            {/* Fast Numeric Keypad */}
+            <div className="grid grid-cols-3 gap-2.5 max-w-xs mx-auto">
+              {['1', '2', '3', '4', '5', '6', '7', '8', '9', '', '0', 'DEL'].map((key, i) => {
+                if (!key) return <div key={i} />;
+                if (key === 'DEL') {
+                  return (
+                    <button
+                      key={i}
+                      onClick={() => setPinEntry((p) => p.slice(0, -1))}
+                      className="h-12 rounded-xl bg-zinc-800/60 flex items-center justify-center text-zinc-300 active:bg-zinc-700"
+                    >
+                      <Delete className="w-5 h-5" />
+                    </button>
+                  );
+                }
+                return (
+                  <button
+                    key={i}
+                    onClick={() => handlePinKey(key)}
+                    className="h-12 rounded-xl bg-zinc-800 hover:bg-zinc-700 active:scale-95 font-semibold text-lg transition"
+                  >
+                    {key}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================
+          SHEET 3: DYNAMIC QR GENERATOR (ALWAYS EMBEDS EXACT AMOUNT)
+         ======================================================================== */}
+      {activeSheet === 'GENERATE_QR' && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-end justify-center max-w-md mx-auto">
+          <div className="w-full bg-zinc-900 border-t border-zinc-800 rounded-t-3xl p-6 pb-8">
+            <div className="flex items-center justify-between mb-4">
+              <span className="font-semibold flex items-center gap-2">
+                <QrCode className="w-4 h-4 text-emerald-400" /> Dynamic Payment QR
+              </span>
+              <button
+                onClick={() => setActiveSheet(null)}
+                className="p-1.5 bg-zinc-800 rounded-full text-zinc-400"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="mb-4">
+              <label className="text-xs text-zinc-400">Amount to Receive (COINS)</label>
+              <input
+                type="number"
+                value={requestAmount}
+                onChange={(e) => {
+                  setRequestAmount(e.target.value);
+                  refreshDynamicQr(e.target.value);
+                }}
+                className="w-full mt-1 bg-zinc-950 border border-zinc-800 rounded-xl px-4 py-2.5 text-lg font-bold text-emerald-400 focus:outline-none focus:border-emerald-500"
+              />
+            </div>
+
+            <div className="bg-white p-5 rounded-2xl flex flex-col items-center justify-center mx-auto w-fit">
+              <QRCodeSVG value={dynamicQrPayload} size={200} level="M" />
+            </div>
+            <p className="text-center text-xs text-zinc-400 mt-3">
+              Payer sees <strong className="text-white">{user.name}</strong> •{' '}
+              <strong className="text-emerald-400">{requestAmount || 0} COINS</strong>
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================
+          SHEET 4: BUY CURRENCY VIA M-PESA STK PUSH
+         ======================================================================== */}
+      {activeSheet === 'TOPUP' && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-end justify-center max-w-md mx-auto">
+          <div className="w-full bg-zinc-900 border-t border-zinc-800 rounded-t-3xl p-6 pb-8">
+            <div className="flex items-center justify-between mb-4">
+              <span className="font-semibold">Buy COINS via M-PESA</span>
+              <button
+                onClick={() => setActiveSheet(null)}
+                className="p-1.5 bg-zinc-800 rounded-full text-zinc-400"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleMpesaTopup} className="space-y-4">
+              <div>
+                <label className="text-xs text-zinc-400">Amount in KES (1 KES = 1 COIN)</label>
+                <input
+                  type="number"
+                  min={10}
+                  value={topupAmount}
+                  onChange={(e) => setTopupAmount(e.target.value)}
+                  className="w-full mt-1 bg-zinc-950 border border-zinc-800 rounded-xl px-4 py-3 text-xl font-bold focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div className="flex gap-2">
+                {['100', '500', '1000'].map((preset) => (
+                  <button
+                    type="button"
+                    key={preset}
+                    onClick={() => setTopupAmount(preset)}
+                    className="flex-1 py-2 rounded-xl bg-zinc-800 text-xs font-semibold hover:bg-zinc-700"
+                  >
+                    KES {preset}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="submit"
+                disabled={isTopupPending}
+                className="w-full bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-zinc-950 font-bold py-3.5 rounded-xl transition"
+              >
+                {isTopupPending
+                  ? 'Sending M-PESA STK Prompt...'
+                  : `Send M-PESA Prompt (KES ${topupAmount || 0})`}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
